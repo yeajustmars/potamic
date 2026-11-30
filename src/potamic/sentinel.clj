@@ -8,6 +8,7 @@
             [potamic.fmt :refer [GREEN NC]]
             [potamic.queue :as p]
             [potamic.sentinel.validation :as sv]
+            [potamic.util :as util]
             [potamic.validation :as v]
             [taoensso.timbre :as log]))
 
@@ -864,13 +865,12 @@
   (start-sentinel! [this]
     (let [queue-exists? (p/get-queue queue-name)
           [_ ?create-err] (when-not queue-exists?
-                            (let [res (p/create-queue! queue-name
-                                                       queue-conn
-                                                       :group queue-group
-                                                       :init-id init-id)]
-                              (when-not (second res)
-                                (log/info STQ-LABEL "Created queue: " queue-name))
-                              res))]
+                            (p/create-queue! queue-name
+                                             queue-conn
+                                             :group queue-group
+                                             :init-id init-id)
+
+                            (log/info STQ-LABEL "Created queue: " queue-name))]
       (if ?create-err
         (let [err (e/error
                     {:potamic/err-type :potamic/internal-err
@@ -879,36 +879,35 @@
                                            "Sentinel '" queue-name "'.")
                      :potamic/err-data {:this this :err ?create-err}})]
           (e/throw-potamic-error err))
-        (if (get-attr this :started?)
-          this
-          (do
-            (set-attr this :started? true)
-            (set-attr this :stopped? false)
-            (async/thread
-              (when (pos-int? start-offset)
-                (async/<!! (async/timeout start-offset)))
-              (log/info STQ-LABEL (str "Started Sentinel: " queue-name))
-              (loop [n-runs 0]
-                (let [n-runs (inc n-runs)
-                      _ (set-attr this :n-runs n-runs)
-                      [?signal _] (async/alts!! [signal-chan
-                                                 (async/timeout frequency)])]
-                  (if (= ?signal :stop)
-                    (do (set-attr this :started? false)
-                        (set-attr this :stopped? true)
-                        (log/info STQ-LABEL "Stopped Sentinel for " queue-name)
-                        nil)
-                    (do
-                      (try
-                        (handler this)
-                        (catch Throwable t
-                          (set-attr this :last-error (potamic.util/make-exception t))
-                          (log/error t STQ-LABEL "Handler error in Sentinel: " queue-name)))
-                      (recur n-runs))))))
-            this)))))
+        (do
+          (when (pos-int? start-offset)
+            (async/<!! (async/timeout start-offset)))
+          (set-attr this :started? true)
+          (set-attr this :stopped? false)
+          (log/info STQ-LABEL (str "Started Sentinel:" queue-name))
+          (async/go-loop
+            [this this, n-runs 0]
+            (let [n-runs (inc n-runs)
+                  this (set-attr this :n-runs n-runs)
+                  [?signal _] (async/alts! [signal-chan
+                                            (async/timeout frequency)])]
+              (if (= ?signal :stop)
+                (do (set-attr this :started? false)
+                    (set-attr this :stopped? true)
+                    (log/info STQ-LABEL "Stopped Sentinel for " queue-name)
+                    nil)
+                (do
+                  (try
+                    (handler this)
+                    (catch Throwable t
+                      (set-attr this :last-error (util/make-exception t))
+                      (log/error
+                        t STQ-LABEL "Unhandled error in Sentinel handler for" queue-name)))
+                  (recur this n-runs)))))
+          this))))
 
   (stop-sentinel! [this]
-    (async/put! (get-signal-channel this) :stop)
+    (async/go (async/>! (get-signal-channel this) :stop))
     this))
 
 (defn create-sentinel
@@ -983,18 +982,23 @@
   - `potamic.sentinel/set-attr`
   - `potamic.sentinel/start-sentinel!`
   - `potamic.sentinel/stop-sentinel!`"
-  [{:keys [queue-uri queue-name queue-group queue-backend init-id frequency start-offset handler]
+  [{:keys [queue-uri queue-name queue-group queue-backend
+           pool pool-opts spec-opts
+           init-id frequency start-offset handler]
     :or {start-offset 0 init-id 0}}]
-  (let [queue-conn (if queue-backend
-                     (potamic.db/make-conn :uri queue-uri :backend queue-backend)
-                     (potamic.db/make-conn :uri queue-uri))
-        args {:queue-conn queue-conn
-              :queue-name queue-name
-              :queue-group queue-group
-              :init-id init-id
-              :frequency frequency
+  (let [conn-args  (cond-> {:uri queue-uri}
+                     queue-backend (assoc :backend queue-backend)
+                     pool          (assoc :pool pool)
+                     pool-opts     (assoc :pool-opts pool-opts)
+                     spec-opts     (assoc :spec-opts spec-opts))
+        queue-conn (apply potamic.db/make-conn (mapcat identity conn-args))
+        args {:queue-conn   queue-conn
+              :queue-name   queue-name
+              :queue-group  queue-group
+              :init-id      init-id
+              :frequency    frequency
               :start-offset start-offset
-              :handler handler}]
+              :handler      handler}]
     (if-let [args-err (v/invalidate sv/CreateSentinelArgs args)]
       (let [err (e/error
                   {:potamic/err-type :potamic/args-err
@@ -1005,8 +1009,7 @@
                                       :err args-err}})]
         (e/throw-potamic-error err))
       (let [state (atom {:started? false :stopped? false :n-runs 0})
-            signal-chan (async/chan (async/sliding-buffer 1))]
+            signal-chan (async/chan)]
         (map->Sentinel (assoc args
                               :state state
                               :signal-chan signal-chan))))))
-
