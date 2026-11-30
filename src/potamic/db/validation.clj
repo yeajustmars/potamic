@@ -8,11 +8,15 @@
 (def OptionalKvrocksMode
   [:kvrocks-mode {:optional true :default :namespace} [:maybe [:enum :redis :namespace]]])
 
+(def OptionalTimeoutMs
+  [:timeout-ms {:optional true} [:maybe pos-int?]])
+
 (def UriSpec
   [:map {:closed true}
    [:uri (v/f v/valid-redis-uri? "Invalid Redis URI")]
    OptionalBackend
-   OptionalKvrocksMode])
+   OptionalKvrocksMode
+   OptionalTimeoutMs])
 
 (def MapSpec
   [:map {:closed true}
@@ -22,7 +26,8 @@
    [:password {:optional true} [:maybe [:string {:min 1 :max 1024}]]]
    [:db [:int {:min 0 :max 64}]]
    OptionalBackend
-   OptionalKvrocksMode])
+   OptionalKvrocksMode
+   OptionalTimeoutMs])
 
 (def Conn
   (malli/schema
@@ -34,6 +39,7 @@
   [:map
    OptionalBackend
    OptionalKvrocksMode
+   OptionalTimeoutMs
    [:uri (v/f v/valid-redis-uri? "Invalid Redis URI")]
    [:pool {:optional true} map?]
    [:skip-checks? {:optional true} [:maybe :boolean]]])

@@ -9,20 +9,17 @@
             [taoensso.timbre :as log]))
 
 (defn- -make-redis-conn
-  "Makes a standard Redis connection usable by Carmine.
-
-  - If it's a native redis:// URI, preserve the raw URI string for standard Carmine behavior.
-  - If it's a kvrocks:// URI in Redis-mode, unpack it so Carmine doesn't reject the scheme."
-  [uri parsed-uri pool skip-checks?]
-  (let [spec (if (= "redis" (:scheme parsed-uri))
-               {:backend :redis :uri uri}
-               (-> (select-keys parsed-uri [:host :port :password :db :user])
-                   (assoc :backend :redis)))
+  [uri parsed-uri pool timeout-ms skip-checks?]
+  (let [spec (cond-> (if (= "redis" (:scheme parsed-uri))
+                       {:backend :redis :uri uri}
+                       (-> (select-keys parsed-uri [:host :port :password :db :user])
+                           (assoc :backend :redis)))
+               timeout-ms (assoc :timeout-ms timeout-ms))
         conn {:pool pool :spec spec}]
     (if skip-checks?
       conn
       (try
-        (wcar conn (car/ping))
+        (pcar conn (car/ping))
         conn
         (catch Exception e
           (let [err (e/error {:potamic/err-type :potamic/db-err
@@ -49,9 +46,10 @@
   (0-N) in that it creates password-protected namespaces instead of numbers. This function
   mimics Kvrocks into behaving like Redis by creating a Namespace of `N` with a password of
   `N` and injecting `(car/auth N)` via `potamic.connection/pcar`."
-  [parsed-uri pool skip-checks?]
-  (let [spec (-> (select-keys parsed-uri [:host :port :password :db])
-                 (assoc :backend :kvrocks))
+  [parsed-uri pool timeout-ms skip-checks?]
+  (let [spec (cond-> (-> (select-keys parsed-uri [:host :port :password :db])
+                         (assoc :backend :kvrocks))
+               timeout-ms (assoc :timeout-ms timeout-ms))
         conn {:pool pool
               :spec spec}]
     (if skip-checks?
@@ -83,7 +81,7 @@
 
 (defn make-conn
   "Creates a connection for Redis or Kvrocks. Returns `conn` or throws Potamic Error."
-  [& {:keys [backend kvrocks-mode uri pool skip-checks?] :as args}]
+  [& {:keys [backend kvrocks-mode uri pool timeout-ms skip-checks?] :as args}]
   (if-let [args-err (v/invalidate dbv/MakeConnArgs args)]
     (let [err (e/error {:potamic/err-type :potamic/args-err
                         :potamic/err-fatal? true
@@ -101,8 +99,8 @@
                              :redis
                              (or scheme-backend backend :redis))]
       (case resolved-backend
-        :kvrocks (-make-kvrocks-conn parsed-uri pool skip-checks?)
-        (-make-redis-conn uri parsed-uri pool skip-checks?)))))
+        :kvrocks (-make-kvrocks-conn parsed-uri pool timeout-ms skip-checks?)
+        (-make-redis-conn uri parsed-uri pool timeout-ms skip-checks?)))))
 
 (defn key-exists?
   "Returns boolean after checking if key exists in DB."
