@@ -8,14 +8,28 @@
             [taoensso.carmine :as car :refer [wcar]]
             [taoensso.timbre :as log]))
 
+(def ^:private passthrough-spec-keys
+  [:timeout-ms :conn-timeout-ms :read-timeout-ms
+   :max-retries :retry-sleep-ms
+   :ssl-fn :conn-setup-fn :instrument])
+
+(defn- -merge-spec-opts
+  [base-spec uri-spec-opts explicit-spec-opts top-args]
+  (let [top-spec-opts (into {}
+                            (keep (fn [k]
+                                    (when (some? (get top-args k))
+                                      [k (get top-args k)])))
+                            passthrough-spec-keys)]
+    (merge base-spec uri-spec-opts explicit-spec-opts top-spec-opts)))
+
 (defn- -make-redis-conn
-  [uri parsed-uri pool timeout-ms skip-checks?]
-  (let [spec (cond-> (if (= "redis" (:scheme parsed-uri))
-                       {:backend :redis :uri uri}
-                       (-> (select-keys parsed-uri [:host :port :password :db :user])
-                           (assoc :backend :redis)))
-               timeout-ms (assoc :timeout-ms timeout-ms))
-        conn {:pool pool :spec spec}]
+  [clean-uri parsed-uri pool merged-spec-opts skip-checks?]
+  (let [base-spec (if (= "redis" (:scheme parsed-uri))
+                    {:backend :redis :uri clean-uri}
+                    (-> (select-keys parsed-uri [:host :port :password :db :user])
+                        (assoc :backend :redis)))
+        spec      (merge base-spec merged-spec-opts)
+        conn      {:pool pool :spec spec}]
     (if skip-checks?
       conn
       (try
@@ -31,9 +45,7 @@
             (throw e)))))))
 
 (def kvrocks-namespaces_
-  "Tracks created Kvrocks Namespaces for side-effect purposes.
-  When `make-conn` is called for `:kvrocks` backend, a new namespace is created
-  if it doesn't already exist."
+  "Tracks created Kvrocks Namespaces for side-effect purposes."
   (atom #{}))
 
 (defn reset-kvrocks-namespaces!
@@ -42,20 +54,15 @@
   (reset! kvrocks-namespaces_ #{}))
 
 (defn- -make-kvrocks-conn
-  "Makes a Kvrocks connection usable by Carmine. Kvrocks changes how Redis does databases
-  (0-N) in that it creates password-protected namespaces instead of numbers. This function
-  mimics Kvrocks into behaving like Redis by creating a Namespace of `N` with a password of
-  `N` and injecting `(car/auth N)` via `potamic.connection/pcar`."
-  [parsed-uri pool timeout-ms skip-checks?]
-  (let [spec (cond-> (-> (select-keys parsed-uri [:host :port :password :db])
-                         (assoc :backend :kvrocks))
-               timeout-ms (assoc :timeout-ms timeout-ms))
-        conn {:pool pool
-              :spec spec}]
+  [parsed-uri pool merged-spec-opts skip-checks?]
+  (let [base-spec (-> (select-keys parsed-uri [:host :port :password :db])
+                      (assoc :backend :kvrocks))
+        spec      (merge base-spec merged-spec-opts)
+        conn      {:pool pool :spec spec}]
     (if skip-checks?
       conn
-      (let [db (:db spec)
-            pw (:password spec)
+      (let [db     (:db spec)
+            pw     (:password spec)
             ns-cmd ["NAMESPACE" "ADD" (str db) (str db)]]
         (when-not (contains? @kvrocks-namespaces_ db)
           (try
@@ -80,8 +87,10 @@
     conn))
 
 (defn make-conn
-  "Creates a connection for Redis or Kvrocks. Returns `conn` or throws Potamic Error."
-  [& {:keys [backend kvrocks-mode uri pool timeout-ms skip-checks?] :as args}]
+  "Creates a connection for Redis or Kvrocks. Supports dynamic pool and Carmine
+   socket/retry options via `:pool-opts`, `:spec-opts`, direct keyword args,
+   or URI query parameters (e.g. `?mode=redis&read-timeout-ms=30000&max-wait-ms=5000`)."
+  [& {:keys [backend kvrocks-mode uri pool pool-opts spec-opts skip-checks?] :as args}]
   (if-let [args-err (v/invalidate dbv/MakeConnArgs args)]
     (let [err (e/error {:potamic/err-type :potamic/args-err
                         :potamic/err-fatal? true
@@ -89,18 +98,24 @@
                                               "potamic.db/make-conn")
                         :potamic/err-data {:args args :err args-err}})]
       (e/throw-potamic-error err))
-    (let [pool (or pool (conn/make-connection-pool))
-          parsed-uri (pu/parse-redis-uri uri)
-          scheme-backend (when (= "kvrocks" (:scheme parsed-uri)) :kvrocks)
-          uri-mode (get-in parsed-uri [:query "mode"])
-          mode (or kvrocks-mode (when (= uri-mode "redis") :redis) :namespace)
+    (let [uri-tuning       (conn/extract-uri-tuning-opts uri)
+          clean-uri        (conn/finalize-clean-uri uri-tuning)
+          merged-pool-opts (merge (:pool-opts uri-tuning)
+                                  (when (map? pool-opts)
+                                    (conn/normalize-pool-opts pool-opts)))
+          resolved-pool    (or pool (conn/make-connection-pool merged-pool-opts))
+          merged-spec-opts (-merge-spec-opts {} (:spec-opts uri-tuning) spec-opts args)
+          parsed-uri       (pu/parse-redis-uri uri)
+          scheme-backend   (when (= "kvrocks" (:scheme parsed-uri)) :kvrocks)
+          uri-mode         (get-in parsed-uri [:query "mode"])
+          mode             (or kvrocks-mode (when (= uri-mode "redis") :redis) :namespace)
           resolved-backend (if (and (or (= scheme-backend :kvrocks) (= backend :kvrocks))
                                     (= mode :redis))
                              :redis
                              (or scheme-backend backend :redis))]
       (case resolved-backend
-        :kvrocks (-make-kvrocks-conn parsed-uri pool timeout-ms skip-checks?)
-        (-make-redis-conn uri parsed-uri pool timeout-ms skip-checks?)))))
+        :kvrocks (-make-kvrocks-conn parsed-uri resolved-pool merged-spec-opts skip-checks?)
+        (-make-redis-conn clean-uri parsed-uri resolved-pool merged-spec-opts skip-checks?)))))
 
 (defn key-exists?
   "Returns boolean after checking if key exists in DB."

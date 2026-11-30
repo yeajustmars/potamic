@@ -982,18 +982,23 @@
   - `potamic.sentinel/set-attr`
   - `potamic.sentinel/start-sentinel!`
   - `potamic.sentinel/stop-sentinel!`"
-  [{:keys [queue-uri queue-name queue-group queue-backend init-id frequency start-offset handler]
+  [{:keys [queue-uri queue-name queue-group queue-backend
+           pool pool-opts spec-opts
+           init-id frequency start-offset handler]
     :or {start-offset 0 init-id 0}}]
-  (let [queue-conn (if queue-backend
-                     (potamic.db/make-conn :uri queue-uri :backend queue-backend)
-                     (potamic.db/make-conn :uri queue-uri))
-        args {:queue-conn queue-conn
-              :queue-name queue-name
-              :queue-group queue-group
-              :init-id init-id
-              :frequency frequency
+  (let [conn-args  (cond-> {:uri queue-uri}
+                     queue-backend (assoc :backend queue-backend)
+                     pool          (assoc :pool pool)
+                     pool-opts     (assoc :pool-opts pool-opts)
+                     spec-opts     (assoc :spec-opts spec-opts))
+        queue-conn (apply potamic.db/make-conn (mapcat identity conn-args))
+        args {:queue-conn   queue-conn
+              :queue-name   queue-name
+              :queue-group  queue-group
+              :init-id      init-id
+              :frequency    frequency
               :start-offset start-offset
-              :handler handler}]
+              :handler      handler}]
     (if-let [args-err (v/invalidate sv/CreateSentinelArgs args)]
       (let [err (e/error
                   {:potamic/err-type :potamic/args-err
@@ -1001,7 +1006,7 @@
                    :potamic/err-msg (str "Invalid args provided to "
                                          "potamic.sentinel/create-sentinel.")
                    :potamic/err-data {:args args
-                                :err args-err}})]
+                                      :err args-err}})]
         (e/throw-potamic-error err))
       (let [state (atom {:started? false :stopped? false :n-runs 0})
             signal-chan (async/chan)]
